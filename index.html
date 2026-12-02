@@ -133,6 +133,7 @@ label.f{display:block;font-size:12px;color:var(--muted);margin:0 0 4px;font-weig
     <span class="chip" id="hdrSesi">—</span>
     <span class="grow"></span>
     <span class="chip" id="hdrOutbox" style="display:none;background:#b45309">0 antri</span>
+    <span class="chip" id="hdrRej" style="display:none;background:#b91c1c;cursor:pointer" onclick="go('set')">0 ditolak</span>
     <span class="dot" id="netDot" title="Koneksi"></span>
     <span class="chip" id="hdrUser">—</span>
     <button class="icon-btn" onclick="go('set')" title="Pengaturan">⚙</button>
@@ -159,7 +160,7 @@ label.f{display:block;font-size:12px;color:var(--muted);margin:0 0 4px;font-weig
 
       <div class="card">
         <label class="f">Lokasi</label>
-        <select class="in" id="preLok" onchange="LS.set('sto_lastLok',this.value);updItemFilter()"></select>
+        <select class="in" id="preLok" onchange="LS.set('sto_lastLok',this.value);updItemFilter();persistPre()"></select>
         <div style="height:10px"></div>
         <label class="f">Scan / ketik kode item</label>
         <div class="row" style="margin-bottom:8px;flex-wrap:wrap">
@@ -180,7 +181,7 @@ label.f{display:block;font-size:12px;color:var(--muted);margin:0 0 4px;font-weig
         <div id="preLines"><div class="empty">Belum ada item. Scan item untuk mulai.</div></div>
         <div style="height:10px"></div>
         <label class="f">Catatan (opsional)</label>
-        <input class="in" id="preNote" placeholder="mis. palet sisa produksi, rak B2">
+        <input class="in" id="preNote" placeholder="mis. palet sisa produksi, rak B2" oninput="persistPre()">
       </div>
 
       <div class="row" style="flex-wrap:wrap">
@@ -276,6 +277,11 @@ label.f{display:block;font-size:12px;color:var(--muted);margin:0 0 4px;font-weig
         <button class="btn warn" onclick="flushOutbox(true)">Sinkron antrian</button>
       </div>
       <p class="small" id="setInfo" style="margin-top:12px"></p>
+      <div class="card" id="rejCard" style="display:none;margin-top:12px">
+        <h3 style="margin-top:0;color:var(--red)">Finalisasi offline yang ditolak server</h3>
+        <p class="small">Data hitungan di bawah TIDAK masuk rekap. Laporkan ke supervisor, cek palet, lalu finalisasi ulang bila perlu.</p>
+        <div id="rejList"></div>
+      </div>
     </section>
   </main>
 </div>
@@ -322,16 +328,44 @@ label.f{display:block;font-size:12px;color:var(--muted);margin:0 0 4px;font-weig
 /* ===================== STATE ===================== */
 const LS = {
   get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
-  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch (e) { return false; } },
+  del(k) { try { localStorage.removeItem(k); } catch (e) {} },
+  /* data penting (antrian, isi palet) — beri peringatan keras bila gagal tersimpan */
+  must(k, v) {
+    if (LS.set(k, v)) return true;
+    setTimeout(() => toast('⚠ Memori browser penuh — data TIDAK tersimpan di HP. Segera sinkron / laporkan admin.', 'err'), 50);
+    return false;
+  }
 };
+/* Master item besar (puluhan ribu item) disimpan di IndexedDB, bukan localStorage */
+const DB = {
+  _db: null,
+  open() {
+    if (this._db) return this._db;
+    this._db = new Promise((res, rej) => {
+      try {
+        const r = indexedDB.open('sto_palet', 1);
+        r.onupgradeneeded = () => r.result.createObjectStore('kv');
+        r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+      } catch (e) { rej(e); }
+    });
+    return this._db;
+  },
+  get(k) { return this.open().then(db => new Promise((res, rej) => { const q = db.transaction('kv').objectStore('kv').get(k); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); })); },
+  set(k, v) { return this.open().then(db => new Promise((res, rej) => { const t = db.transaction('kv', 'readwrite'); t.objectStore('kv').put(v, k); t.oncomplete = () => res(true); t.onerror = () => rej(t.error); t.onabort = () => rej(t.error); })); }
+};
+/* Error yang aman dikirim ulang (server sibuk / kuota / koneksi) */
+const RETRY_RE = /sibuk|busy|too many|simultaneous|invoked|exceeded|timeout|timed out|waktu habis|tidak ada respon|service|internal error|server error|gagal terhubung/i;
+const retryable = e => !!(e && (e.network || RETRY_RE.test(e.message || '')));
+const newReq = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 const IN_GAS = typeof google !== 'undefined' && google.script && google.script.run;
 const S = {
   user: LS.get('sto_user', ''), apiUrl: LS.get('sto_api', ''), token: LS.get('sto_token', ''),
   label: LS.get('sto_label', '100x150'), master: LS.get('sto_master', null),
-  outbox: LS.get('sto_outbox', []), hist: LS.get('sto_hist', [])
+  outbox: LS.get('sto_outbox', []), hist: LS.get('sto_hist', []), rejected: LS.get('sto_rejected', [])
 };
 let IDX = {};                                     // kode/barcode (UPPER) -> item
-let PRE = { id: null, rev: null, lines: [] };    // lines: {kode,desk,uom,qty}
+let PRE = { id: null, rev: null, reqId: null, lines: [] };    // lines: {kode,desk,uom,qty}
 let FIN = { h: null, lines: [] };                // lines: {kode,desk,uom,qtyPre,qtyFinal,ket,added}
 let PROG = null;
 
@@ -371,7 +405,7 @@ function api(action, data) {
   if (!S.apiUrl) return Promise.reject(new Error('URL Web App belum diisi di Pengaturan (⚙).'));
   return fetch(S.apiUrl, { method: 'POST', body: JSON.stringify(payload) })
     .catch(() => { const er = new Error('Tidak ada koneksi ke server'); er.network = true; throw er; })
-    .then(r => r.json())
+    .then(r => r.json().catch(() => { const er = new Error('Respon server tidak valid (HTTP ' + r.status + ')'); er.network = true; throw er; }))
     .then(r => { if (!r.ok) throw new Error(r.error); return r.data; });
 }
 
@@ -410,11 +444,23 @@ function applyMaster() {
 }
 function loadMaster(manual) {
   return api('master', { compact: 1 }).then(m => {
+    const keep = m.rows ? { rows: m.rows, lokasi: m.lokasi, sesi: m.sesi, prefix: m.prefix } : m;
     S.master = expandMaster(m);
-    LS.set('sto_master', m.rows ? { rows: m.rows, lokasi: m.lokasi, sesi: m.sesi, prefix: m.prefix } : m);
+    saveMasterLocal(keep);
     applyMaster();
     if (manual) toast(`Master dimuat: ${m.items.length} item, ${m.lokasi.length} lokasi`, 'ok');
   }).catch(e => { if (manual || !S.master) toast(e.message, 'err'); });
+}
+
+function saveMasterLocal(keep) {
+  return DB.set('master', keep).then(() => LS.del('sto_master'))
+    .catch(() => { if (!LS.set('sto_master', keep)) LS.del('sto_master'); });   // tanpa IndexedDB: coba localStorage, jangan sampai memenuhi memori
+}
+function loadMasterLocal() {
+  if (S.master) {                       // versi lama: pindahkan dari localStorage ke IndexedDB → memori lega untuk antrian
+    const keep = S.master; return saveMasterLocal(keep);
+  }
+  return DB.get('master').then(m => { if (m && !S.master) { S.master = expandMaster(m); applyMaster(); } }).catch(() => {});
 }
 
 /* ===================== ITEM PICKER ===================== */
@@ -607,7 +653,23 @@ function addPreLine(it) {
   const i = PRE.lines.findIndex(l => l.kode.toUpperCase() === it.k.toUpperCase());
   if (i >= 0) { toast(it.k + ' sudah ada — tambahkan qty-nya'); focusPreQty(i); return; }
   PRE.lines.push({ kode: it.k, desk: it.d, uom: it.u, qty: '' });
-  renderPre(); focusPreQty(PRE.lines.length - 1);
+  renderPre(); focusPreQty(PRE.lines.length - 1); persistPre();
+}
+/* Isi palet yang sedang diketik disimpan di HP → aman bila halaman ter-refresh / HP mati */
+function persistPre() {
+  if (!PRE.lines.length && !PRE.id) { LS.del('sto_pre_work'); return; }
+  LS.must('sto_pre_work', { id: PRE.id, rev: PRE.rev, reqId: PRE.reqId, lines: PRE.lines,
+    lok: $('preLok').value, note: $('preNote').value, t: Date.now() });
+}
+function restorePre() {
+  const w = LS.get('sto_pre_work', null);
+  if (!w || (!w.lines || !w.lines.length) && !w.id) return;
+  PRE = { id: w.id || null, rev: w.rev || null, reqId: w.reqId || null, lines: w.lines || [] };
+  if (PRE.id) { $('preMode').textContent = 'EDIT PALET · REV ' + PRE.rev; $('preId').textContent = PRE.id; }
+  if (w.lok) setLokasi(w.lok);
+  $('preNote').value = w.note || '';
+  renderPre();
+  setTimeout(() => toast('Isi palet yang belum disimpan (' + PRE.lines.length + ' item) dipulihkan', 'ok'), 400);
 }
 function focusPreQty(i) { setTimeout(() => { const q = document.querySelector(`#preLines .qty[data-i="${i}"]`); if (q) { q.focus(); q.select(); } }, 30); }
 function renderPre() {
@@ -620,16 +682,16 @@ function renderPre() {
       <button class="x" onclick="delPre(${i})">✕</button>
     </div>`).join('');
 }
-function delPre(i) { PRE.lines.splice(i, 1); renderPre(); }
+function delPre(i) { PRE.lines.splice(i, 1); renderPre(); persistPre(); }
 document.addEventListener('input', e => {
-  if (e.target.matches('#preLines .qty')) PRE.lines[+e.target.dataset.i].qty = e.target.value;
+  if (e.target.matches('#preLines .qty')) { PRE.lines[+e.target.dataset.i].qty = e.target.value; persistPre(); }
 });
 document.addEventListener('keydown', e => {
   if (e.key === 'Enter' && e.target.matches('#preLines .qty')) { e.preventDefault(); $('preItem').focus(); }
 });
 function resetPre(ask) {
   const doIt = () => {
-    PRE = { id: null, rev: null, lines: [] };
+    PRE = { id: null, rev: null, reqId: null, lines: [] }; LS.del('sto_pre_work');
     $('preMode').textContent = 'PALET BARU'; $('preId').textContent = 'ID dibuat otomatis saat simpan';
     $('preNote').value = ''; renderPre(); $('preItem').focus();
   };
@@ -644,9 +706,11 @@ function savePre(print) {
   const bad = PRE.lines.findIndex(l => isNaN(pnum(l.qty)) || pnum(l.qty) < 0);
   if (bad >= 0) { toast('Qty ' + PRE.lines[bad].kode + ' belum diisi / tidak valid', 'err'); focusPreQty(bad); return; }
   LS.set('sto_lastLok', lok);
+  if (!PRE.reqId) PRE.reqId = newReq();   // sama untuk setiap ulangan → server tidak membuat palet dobel
+  persistPre();
   const btn = $('btnPreSave'); busy(btn, true, 'Menyimpan');
   api('saveDraft', {
-    palletId: PRE.id, rev: PRE.rev, lokasi: lok, catatan: $('preNote').value.trim(),
+    palletId: PRE.id, rev: PRE.rev, reqId: PRE.reqId, lokasi: lok, catatan: $('preNote').value.trim(),
     items: PRE.lines.map(l => ({ kode: l.kode, qty: pnum(l.qty) }))
   }).then(pal => {
     busy(btn, false); beep(true);
@@ -657,7 +721,11 @@ function savePre(print) {
     $('btnReprint').onclick = () => printLabel(pal);
     if (print) printLabel(pal);
     resetPre(false);
-  }).catch(e => { busy(btn, false); beep(false); toast(e.message, 'err'); });
+  }).catch(e => {
+    busy(btn, false); beep(false);
+    if (retryable(e)) toast('Koneksi / server bermasalah — palet BELUM PASTI tersimpan. Isi palet tetap aman di HP, tekan Simpan lagi (tidak akan dobel).', 'err');
+    else toast(e.message, 'err');
+  });
 }
 /* Edit palet: pilih dari dropdown palet DRAFT, atau ketik / scan ID */
 function draftOptions(list) {
@@ -681,10 +749,10 @@ function preLoadAsk() {
     if (!id) return;
     api('getPallet', { palletId: id }).then(pal => {
       if (pal.header.STATUS !== 'DRAFT') return toast('Palet ' + pal.header.PALLET_ID + ' berstatus ' + pal.header.STATUS + ' — tidak bisa diedit di Pre-STO', 'err');
-      PRE = { id: pal.header.PALLET_ID, rev: pal.header.REV, lines: pal.lines.map(l => ({ kode: l.kode, desk: l.desk, uom: l.uom, qty: String(l.qtyPre) })) };
+      PRE = { id: pal.header.PALLET_ID, rev: pal.header.REV, reqId: null, lines: pal.lines.map(l => ({ kode: l.kode, desk: l.desk, uom: l.uom, qty: String(l.qtyPre) })) };
       $('preMode').textContent = 'EDIT PALET · REV ' + pal.header.REV; $('preId').textContent = pal.header.PALLET_ID;
       setLokasi(pal.header.LOKASI); $('preNote').value = pal.header.CATATAN || '';
-      $('preDone').innerHTML = ''; renderPre(); toast('Palet dimuat', 'ok');
+      $('preDone').innerHTML = ''; renderPre(); persistPre(); toast('Palet dimuat', 'ok');
       if (!S.master) loadMaster(false);
     }).catch(e => toast(e.message, 'err'));
   });
@@ -762,6 +830,10 @@ function loadFinal(id) {
     FIN.h = p.header;
     FIN.lines = p.lines.map(l => ({ kode: l.kode, desk: l.desk, uom: l.uom, qtyPre: l.qtyPre,
       qtyFinal: String(l.qtyFinal != null ? l.qtyFinal : l.qtyPre), ket: l.ket, added: false, orig: true }));
+    const w = LS.get('sto_fin_work', null);
+    if (w && w.id === p.header.PALLET_ID && String(w.rev) === String(p.header.REV) && p.header.STATUS === 'DRAFT' && w.lines && w.lines.length) {
+      FIN.lines = w.lines; setTimeout(() => toast('Hitungan palet ini yang belum difinalisasi dipulihkan', 'ok'), 300);
+    } else if (w && w.id === p.header.PALLET_ID) LS.del('sto_fin_work');
     renderFinal(); $('finScan').value = '';
   }).catch(e => { beep(false); FIN = { h: null, lines: [] }; $('finBody').innerHTML = ''; $('finBar').style.display = 'none'; toast(e.message, 'err'); });
 }
@@ -822,8 +894,8 @@ function renderFinLines() {
   updFinSum();
 }
 document.addEventListener('input', e => {
-  if (e.target.matches('.fq')) { const i = +e.target.dataset.i; FIN.lines[i].qtyFinal = e.target.value; $('sel' + i).innerHTML = selChip(FIN.lines[i].qtyPre, e.target.value); updFinSum(); }
-  if (e.target.matches('.fk')) FIN.lines[+e.target.dataset.i].ket = e.target.value;
+  if (e.target.matches('.fq')) { const i = +e.target.dataset.i; FIN.lines[i].qtyFinal = e.target.value; $('sel' + i).innerHTML = selChip(FIN.lines[i].qtyPre, e.target.value); updFinSum(); persistFin(); }
+  if (e.target.matches('.fk')) { FIN.lines[+e.target.dataset.i].ket = e.target.value; persistFin(); }
 });
 document.addEventListener('keydown', e => {
   if (e.key === 'Enter' && e.target.matches('.fq')) {
@@ -840,15 +912,19 @@ function updFinSum() {
   const tp = FIN.lines.reduce((s, l) => s + l.qtyPre, 0), tf = FIN.lines.reduce((s, l) => s + (pnum(l.qtyFinal) || 0), 0);
   $('finSum').innerHTML = `<b>${esc(FIN.h.PALLET_ID)}</b> · ${n} item · <b style="color:${diff ? 'var(--red)' : 'var(--green)'}">${diff} selisih</b><br>Pre ${nf(tp)} → Final ${nf(tf)}`;
 }
-function allMatch() { FIN.lines.forEach(l => l.qtyFinal = String(l.qtyPre)); renderFinLines(); toast('Semua qty final = qty pre'); }
+function persistFin() {
+  if (!FIN.h || FIN.h.STATUS !== 'DRAFT') return;
+  LS.must('sto_fin_work', { id: FIN.h.PALLET_ID, rev: FIN.h.REV, lines: FIN.lines, t: Date.now() });
+}
+function allMatch() { FIN.lines.forEach(l => l.qtyFinal = String(l.qtyPre)); renderFinLines(); persistFin(); toast('Semua qty final = qty pre'); }
 function addFinLine(it) {
   const i = FIN.lines.findIndex(l => l.kode.toUpperCase() === it.k.toUpperCase());
   if (i >= 0) { toast(it.k + ' sudah ada di palet ini'); const q = document.querySelector(`.fq[data-i="${i}"]`); q && q.focus(); return; }
   FIN.lines.push({ kode: it.k, desk: it.d, uom: it.u, qtyPre: 0, qtyFinal: '', ket: 'TAMBAHAN SAAT STO', added: true });
-  renderFinLines();
+  renderFinLines(); persistFin();
   setTimeout(() => { const q = document.querySelector(`.fq[data-i="${FIN.lines.length - 1}"]`); q && q.focus(); }, 30);
 }
-function delFin(i) { FIN.lines.splice(i, 1); renderFinLines(); }
+function delFin(i) { FIN.lines.splice(i, 1); renderFinLines(); persistFin(); }
 
 function finalizeAsk() {
   if (!S.user) return ensureUser().then(ok => ok && finalizeAsk());
@@ -873,14 +949,15 @@ function doFinalize() {
     toast('✓ ' + p.header.PALLET_ID + ' FINAL tersimpan', 'ok'); clearFinal();
   }).catch(e => {
     busy(btn, false);
-    if (e.network) {
-      payload.user = S.user; S.outbox.push(payload); LS.set('sto_outbox', S.outbox); updNet();
-      addHist(payload.palletId, '-', 'ANTRI'); beep(true);
-      toast('Offline — ' + payload.palletId + ' masuk antrian, otomatis terkirim saat online', 'ok'); clearFinal();
+    if (retryable(e)) {
+      payload.user = S.user; payload.t = Date.now(); S.outbox.push(payload);
+      if (!LS.must('sto_outbox', S.outbox)) { S.outbox.pop(); return; }   // gagal simpan antrian → jangan hapus layar hitungan
+      updNet(); addHist(payload.palletId, '-', 'ANTRI'); beep(true);
+      toast((e.network ? 'Offline' : 'Server sibuk') + ' — ' + payload.palletId + ' masuk antrian, otomatis terkirim ulang', 'ok'); clearFinal();
     } else { beep(false); toast(e.message, 'err'); }
   });
 }
-function clearFinal() { FIN = { h: null, lines: [] }; $('finBody').innerHTML = ''; $('finBar').style.display = 'none'; $('finScan').focus(); PROG = null; }
+function clearFinal() { LS.del('sto_fin_work'); FIN = { h: null, lines: [] }; $('finBody').innerHTML = ''; $('finBar').style.display = 'none'; $('finScan').focus(); PROG = null; }
 function reopenAsk() {
   dialog('Buka kembali palet FINAL', '<label class="f">PIN supervisor</label><input class="in" id="pin" type="password" inputmode="numeric"><div style="height:8px"></div><label class="f">Alasan</label><input class="in" id="alasan" placeholder="mis. salah hitung item X">', 'Buka kembali', 'warn')
     .then(v => {
@@ -922,15 +999,35 @@ function flushOutbox(manual) {
       S.hist.forEach(h => { if (h.id === p.palletId && h.st === 'ANTRI') h.st = 'FINAL'; }); LS.set('sto_hist', S.hist); renderHist();
       next();
     }).catch(e => {
-      flushing = false; updNet();
-      if (!e.network) {   // ditolak server (mis. sudah final oleh orang lain) — keluarkan dari antrian & laporkan
-        S.outbox.shift(); LS.set('sto_outbox', S.outbox); updNet();
-        toast('Antrian ' + p.palletId + ' ditolak: ' + e.message, 'err');
-      } else if (manual) toast('Masih offline', 'err');
+      flushing = false;
+      if (retryable(e)) { updNet(); if (manual) toast('Belum terkirim: ' + e.message + ' — dicoba lagi otomatis', 'err'); return; }
+      // ditolak server (mis. sudah final oleh orang lain) — JANGAN dibuang: simpan di daftar "ditolak" untuk dicek supervisor
+      S.rejected.push({ p, err: e.message, t: Date.now() });
+      if (!LS.must('sto_rejected', S.rejected)) { S.rejected.pop(); updNet(); return; }
+      S.outbox.shift(); LS.set('sto_outbox', S.outbox); updNet(); renderRejected();
+      beep(false); toast('Antrian ' + p.palletId + ' DITOLAK: ' + e.message + ' — lihat Pengaturan', 'err');
+      setTimeout(() => flushOutbox(false), 500);   // lanjutkan antrian berikutnya
     });
   };
   next();
 }
+
+function renderRejected() {
+  const n = S.rejected.length;
+  $('hdrRej').style.display = n ? 'inline-block' : 'none'; $('hdrRej').textContent = n + ' ditolak';
+  $('rejCard').style.display = n ? 'block' : 'none';
+  $('rejList').innerHTML = S.rejected.map((r, i) => `<div style="border-top:1px solid #e5e7eb;padding:8px 0">
+    <b>${esc(r.p.palletId)}</b> <span class="small">· ${esc(r.p.user)} · ${esc(new Date(r.p.t || r.t).toLocaleString('id-ID'))}</span>
+    <div class="small" style="color:var(--red)">${esc(r.err)}</div>
+    <div class="small">${(r.p.items || []).map(x => esc(x.kode) + ' = ' + nf(x.qtyFinal)).join(' · ')}</div>
+    <button class="btn" style="margin-top:6px" onclick="dropRejected(${i})">Sudah ditangani — hapus</button></div>`).join('');
+}
+function dropRejected(i) {
+  dialog('Hapus catatan ditolak?', '<p>Pastikan palet ' + esc(S.rejected[i].p.palletId) + ' sudah dicek / difinalisasi ulang.</p>', 'Hapus', 'dang').then(v => {
+    if (!v) return; S.rejected.splice(i, 1); LS.set('sto_rejected', S.rejected); renderRejected();
+  });
+}
+setInterval(() => { if (S.outbox.length && navigator.onLine) flushOutbox(false); }, 60000);   // coba kirim ulang tiap menit
 
 /* ===================== PROGRESS ===================== */
 function loadProgress() {
@@ -1031,7 +1128,8 @@ window.addEventListener('offline', updNet);
 bindPicker('preItem', 'preSugg', addPreLine, curFilter);
 $('preAll').checked = false;
 $('bulkFmt').value = LS.get('sto_bulkfmt', 'A4G');
-applyMaster(); renderPre(); renderHist(); updNet();
+applyMaster(); renderPre(); renderHist(); updNet(); renderRejected();
+loadMasterLocal(); restorePre();
 $('hdrUser').textContent = S.user || '—';
 // master selalu dimuat (tidak menunggu nama petugas), supaya daftar lokasi & item tersedia
 if (IN_GAS || S.apiUrl) { loadMaster(false); flushOutbox(false); }
