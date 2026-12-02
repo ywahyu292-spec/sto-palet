@@ -138,6 +138,7 @@ label.f{display:block;font-size:12px;color:var(--muted);margin:0 0 4px;font-weig
     <span class="chip" id="hdrUser">—</span>
     <button class="icon-btn" onclick="go('set')" title="Pengaturan">⚙</button>
   </header>
+  <div class="warnbox" id="verBanner" style="display:none;margin:8px 12px 0"></div>
   <nav class="tabs">
     <button data-t="pre" class="on" onclick="go('pre')">① Pre-STO</button>
     <button data-t="fin" onclick="go('fin')">② STO Final</button>
@@ -160,7 +161,7 @@ label.f{display:block;font-size:12px;color:var(--muted);margin:0 0 4px;font-weig
 
       <div class="card">
         <label class="f">Lokasi</label>
-        <select class="in" id="preLok" onchange="LS.set('sto_lastLok',this.value);updItemFilter();persistPre()"></select>
+        <select class="in" id="preLok" onchange="LS.set('sto_lastLok',this.value);updItemFilter();updSesi();persistPre()"></select>
         <div style="height:10px"></div>
         <label class="f">Scan / ketik kode item</label>
         <div class="row" style="margin-bottom:8px;flex-wrap:wrap">
@@ -250,6 +251,9 @@ label.f{display:block;font-size:12px;color:var(--muted);margin:0 0 4px;font-weig
         <h3>Petugas</h3>
         <label class="f">Nama petugas</label>
         <input class="in" id="setUser" placeholder="mis. Yoga / Tim Gudang A">
+        <div style="height:10px"></div>
+        <label class="f">PIN petugas (bila sudah didaftarkan admin di MASTER_USER)</label>
+        <input class="in" id="setUpin" type="password" inputmode="numeric" placeholder="kosongkan bila belum ada">
       </div>
       <div class="card" id="apiCard">
         <h3>Koneksi Google Sheet</h3>
@@ -358,9 +362,10 @@ const DB = {
 const RETRY_RE = /sibuk|busy|too many|simultaneous|invoked|exceeded|timeout|timed out|waktu habis|tidak ada respon|service|internal error|server error|gagal terhubung/i;
 const retryable = e => !!(e && (e.network || RETRY_RE.test(e.message || '')));
 const newReq = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+const APP_VER = 10;   // harus sama dengan APP_VER di Code.gs
 const IN_GAS = typeof google !== 'undefined' && google.script && google.script.run;
 const S = {
-  user: LS.get('sto_user', ''), apiUrl: LS.get('sto_api', ''), token: LS.get('sto_token', ''),
+  user: LS.get('sto_user', ''), upin: LS.get('sto_upin', ''), apiUrl: LS.get('sto_api', ''), token: LS.get('sto_token', ''),
   label: LS.get('sto_label', '100x150'), master: LS.get('sto_master', null),
   outbox: LS.get('sto_outbox', []), hist: LS.get('sto_hist', []), rejected: LS.get('sto_rejected', [])
 };
@@ -395,7 +400,7 @@ function busy(btn, on, text) {
 
 /* ===================== API ===================== */
 function api(action, data) {
-  const payload = Object.assign({ action, token: S.token, user: S.user }, data || {});
+  const payload = Object.assign({ action, token: S.token, user: S.user, upin: S.upin, appVer: APP_VER }, data || {});
   if (IN_GAS) {
     return new Promise((res, rej) => google.script.run
       .withSuccessHandler(r => r && r.ok ? res(r.data) : rej(new Error(r ? r.error : 'Tidak ada respon')))
@@ -439,6 +444,7 @@ function applyMaster() {
   const cur = $('preLok').value || LS.get('sto_lastLok', '');
   $('preLok').innerHTML = '<option value="">— pilih lokasi —</option>' + lok;
   if (cur) $('preLok').value = cur;
+  updSesi();
   $('fLok').innerHTML = '<option value="">Semua lokasi</option>' + lok;
   updItemFilter();
 }
@@ -447,11 +453,27 @@ function loadMaster(manual) {
     const keep = m.rows ? { rows: m.rows, lokasi: m.lokasi, sesi: m.sesi, prefix: m.prefix } : m;
     S.master = expandMaster(m);
     saveMasterLocal(keep);
-    applyMaster();
+    applyMaster(); checkServerInfo(m);
     if (manual) toast(`Master dimuat: ${m.items.length} item, ${m.lokasi.length} lokasi`, 'ok');
   }).catch(e => { if (manual || !S.master) toast(e.message, 'err'); });
 }
 
+/* Info dari server: versi aplikasi, status login petugas */
+function checkServerInfo(m) {
+  const b = $('verBanner');
+  if (m.appVer && Number(m.appVer) > APP_VER) {
+    b.innerHTML = '⚠ Aplikasi di HP ini <b>versi lama</b> (v' + APP_VER + ', server v' + esc(m.appVer) + '). Tutup lalu buka ulang aplikasi. Bila masih muncul, minta admin update aplikasi.';
+    b.style.display = 'block';
+  } else b.style.display = 'none';
+  S.me = m.me || null;
+  $('hdrUser').textContent = S.me ? S.me.nama + ' · ' + S.me.peran : (S.user || '—');
+  if (m.loginErr) { S.loginErr = m.loginErr; toast(m.loginErr, 'err'); } else S.loginErr = '';
+}
+function updSesi() {
+  if (!S.master) return;
+  const o = S.master.lokasi.find(x => x.k === $('preLok').value);
+  $('hdrSesi').textContent = (o && o.s) || S.master.sesi;
+}
 function saveMasterLocal(keep) {
   return DB.set('master', keep).then(() => LS.del('sto_master'))
     .catch(() => { if (!LS.set('sto_master', keep)) LS.del('sto_master'); });   // tanpa IndexedDB: coba localStorage, jangan sampai memenuhi memori
@@ -768,10 +790,11 @@ function setLokasi(code) {
 /* Nama petugas wajib sebelum menyimpan — minta langsung bila kosong */
 function ensureUser() {
   if (S.user) return Promise.resolve(true);
-  return dialog('Nama petugas', '<label class="f">Isi nama Anda sebelum menyimpan</label><input class="in" id="uname" placeholder="mis. Eva / Tim Gudang A">', 'Simpan nama')
+  return dialog('Nama petugas', '<label class="f">Isi nama Anda sebelum menyimpan</label><input class="in" id="uname" placeholder="mis. Eva / Tim Gudang A"><div style="height:8px"></div><label class="f">PIN petugas (bila ada)</label><input class="in" id="upin" type="password" inputmode="numeric">', 'Simpan nama')
     .then(v => {
       if (!v || !v.uname) { toast('Nama petugas wajib diisi', 'err'); return false; }
-      S.user = v.uname; LS.set('sto_user', S.user); $('hdrUser').textContent = S.user; return true;
+      S.user = v.uname; LS.set('sto_user', S.user); S.upin = v.upin || ''; LS.set('sto_upin', S.upin);
+      $('hdrUser').textContent = S.user; loadMaster(false); return true;
     });
 }
 
@@ -959,7 +982,7 @@ function doFinalize() {
 }
 function clearFinal() { LS.del('sto_fin_work'); FIN = { h: null, lines: [] }; $('finBody').innerHTML = ''; $('finBar').style.display = 'none'; $('finScan').focus(); PROG = null; }
 function reopenAsk() {
-  dialog('Buka kembali palet FINAL', '<label class="f">PIN supervisor</label><input class="in" id="pin" type="password" inputmode="numeric"><div style="height:8px"></div><label class="f">Alasan</label><input class="in" id="alasan" placeholder="mis. salah hitung item X">', 'Buka kembali', 'warn')
+  dialog('Buka kembali palet FINAL', '<label class="f">PIN supervisor gudang ' + esc(FIN.h.LOKASI) + '</label><input class="in" id="pin" type="password" inputmode="numeric"><div style="height:8px"></div><label class="f">Alasan</label><input class="in" id="alasan" placeholder="mis. salah hitung item X">', 'Buka kembali', 'warn')
     .then(v => {
       if (!v) return;
       api('reopen', { palletId: FIN.h.PALLET_ID, pin: v.pin, alasan: v.alasan })
@@ -1086,12 +1109,12 @@ function printSelected() {
 
 /* ===================== SETTINGS ===================== */
 function fillSettings() {
-  $('setUser').value = S.user; $('setApi').value = S.apiUrl; $('setToken').value = S.token; $('setLabel').value = S.label;
+  $('setUser').value = S.user; $('setUpin').value = S.upin; $('setApi').value = S.apiUrl; $('setToken').value = S.token; $('setLabel').value = S.label;
   $('apiCard').style.display = IN_GAS ? 'none' : 'block';
-  $('setInfo').textContent = `Master: ${S.master ? S.master.items.length + ' item, ' + S.master.lokasi.length + ' lokasi' : 'belum dimuat'} · Antrian offline: ${S.outbox.length}`;
+  $('setInfo').textContent = `Aplikasi v${APP_VER}${S.me ? ' · login: ' + S.me.nama + ' (' + S.me.peran + ', gudang ' + S.me.gudang + ')' : ''}${S.loginErr ? ' · ' + S.loginErr : ''} · Master: ${S.master ? S.master.items.length + ' item, ' + S.master.lokasi.length + ' lokasi' : 'belum dimuat'} · Antrian offline: ${S.outbox.length}`;
 }
 function saveSettings() {
-  S.user = $('setUser').value.trim(); S.apiUrl = $('setApi').value.trim(); S.token = $('setToken').value.trim(); S.label = $('setLabel').value;
+  S.user = $('setUser').value.trim(); S.upin = $('setUpin').value.trim(); LS.set('sto_upin', S.upin); S.apiUrl = $('setApi').value.trim(); S.token = $('setToken').value.trim(); S.label = $('setLabel').value;
   LS.set('sto_user', S.user); LS.set('sto_api', S.apiUrl); LS.set('sto_token', S.token); LS.set('sto_label', S.label);
   $('hdrUser').textContent = S.user || '—';
   if (!S.user) return toast('Nama petugas wajib diisi', 'err');
